@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -84,6 +86,9 @@ func (rc *ReportCleaner) Cleanup(ctx context.Context) error {
 	var freedBytes int64
 
 	for _, rpt := range reports {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		freed := rc.cleanupReport(ctx, rpt)
 		if freed >= 0 {
 			deletedCount++
@@ -107,8 +112,16 @@ func (rc *ReportCleaner) cleanupReport(
 ) int64 {
 	var freedBytes int64
 
-	// Delete file from disk if path is set
+	// Delete file from disk if path is set and strictly inside storagePath
 	if rpt.FilePath != nil && *rpt.FilePath != "" {
+		if rc.storagePath != "" && !isPathWithinDir(rc.storagePath, *rpt.FilePath) {
+			rc.logger.Warn().
+				Str("report_id", rpt.ID).
+				Str("file_path", *rpt.FilePath).
+				Msg("refusing to delete report file outside storage directory")
+			return -1
+		}
+
 		info, err := os.Stat(*rpt.FilePath)
 		if err == nil {
 			freedBytes = info.Size()
@@ -140,4 +153,22 @@ func (rc *ReportCleaner) cleanupReport(
 	}
 
 	return freedBytes
+}
+
+// isPathWithinDir checks that targetPath resolves strictly within baseDir
+// (preventing path traversal outside the configured report storage root).
+func isPathWithinDir(baseDir, targetPath string) bool {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

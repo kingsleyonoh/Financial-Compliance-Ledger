@@ -1,6 +1,7 @@
 package report
 
 import (
+	"context"
 	"embed"
 	"fmt"
 	"html/template"
@@ -9,9 +10,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/domain"
 )
+
+const pdfConvertTimeout = 60 * time.Second
 
 //go:embed templates/*.html
 var templateFS embed.FS
@@ -30,26 +35,52 @@ var templateFuncs = template.FuncMap{
 	"upper":        strings.ToUpper,
 }
 
-// renderTemplate renders the appropriate HTML template for the given report
-// type into the provided writer. Returns an error if the template is not
-// found or fails to execute.
+var (
+	templatesOnce  sync.Once
+	parsedTemplates map[string]*template.Template
+	templatesErr   error
+)
+
+// loadTemplates parses all embedded HTML templates once and caches them
+// for concurrent reuse across report generations.
+func loadTemplates() (map[string]*template.Template, error) {
+	templatesOnce.Do(func() {
+		parsedTemplates = make(map[string]*template.Template, len(templateMap))
+		byFile := make(map[string]*template.Template, len(templateMap))
+		for reportType, tmplFile := range templateMap {
+			if existing, ok := byFile[tmplFile]; ok {
+				parsedTemplates[reportType] = existing
+				continue
+			}
+			tmpl, err := template.New(filepath.Base(tmplFile)).
+				Funcs(templateFuncs).
+				ParseFS(templateFS, tmplFile)
+			if err != nil {
+				templatesErr = fmt.Errorf("parse template %s: %w", tmplFile, err)
+				return
+			}
+			byFile[tmplFile] = tmpl
+			parsedTemplates[reportType] = tmpl
+		}
+	})
+	return parsedTemplates, templatesErr
+}
+
+// renderTemplate renders the appropriate cached HTML template for the given
+// report type into the provided writer.
 func renderTemplate(w io.Writer, reportType string, data *ReportData) error {
-	tmplFile, ok := templateMap[reportType]
+	tmpls, err := loadTemplates()
+	if err != nil {
+		return err
+	}
+	tmpl, ok := tmpls[reportType]
 	if !ok {
 		return fmt.Errorf("unknown report type: %s", reportType)
 	}
 
-	tmpl, err := template.New(filepath.Base(tmplFile)).
-		Funcs(templateFuncs).
-		ParseFS(templateFS, tmplFile)
-	if err != nil {
-		return fmt.Errorf("parse template %s: %w", tmplFile, err)
-	}
-
 	if err := tmpl.Execute(w, data); err != nil {
-		return fmt.Errorf("execute template %s: %w", tmplFile, err)
+		return fmt.Errorf("execute template %s: %w", reportType, err)
 	}
-
 	return nil
 }
 
@@ -82,10 +113,23 @@ func checkWkhtmltopdfAvailable() bool {
 	return err == nil
 }
 
-// convertHTMLToPDF converts an HTML file to PDF using wkhtmltopdf.
-// Returns the PDF file path. The caller must ensure wkhtmltopdf is available.
-func convertHTMLToPDF(htmlPath, pdfPath string) error {
-	cmd := exec.Command("wkhtmltopdf", "--quiet", htmlPath, pdfPath)
+// convertHTMLToPDF converts an HTML file to PDF using wkhtmltopdf with
+// context timeout propagation and local file access disabled.
+func convertHTMLToPDF(ctx context.Context, htmlPath, pdfPath string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, pdfConvertTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(
+		cmdCtx,
+		"wkhtmltopdf",
+		"--quiet",
+		"--disable-local-file-access",
+		htmlPath,
+		pdfPath,
+	)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("wkhtmltopdf: %w: %s", err, string(output))
 	}

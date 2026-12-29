@@ -28,6 +28,9 @@ func NewNotificationRetrier(
 	maxRetries int,
 	logger zerolog.Logger,
 ) *NotificationRetrier {
+	if maxRetries <= 0 {
+		maxRetries = 3
+	}
 	return &NotificationRetrier{
 		notificationStore: ns,
 		hubClient:         hubClient,
@@ -78,6 +81,9 @@ func (r *NotificationRetrier) RetryPending(
 		Msg("retrying pending notifications")
 
 	for _, n := range pending {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		r.retryOne(ctx, n)
 	}
 	return nil
@@ -129,6 +135,13 @@ func (r *NotificationRetrier) retryOne(
 			Int("attempts", newAttempts).
 			Str("status", status).
 			Msg("notification retry failed")
+		return
+	}
+
+	if resp.Status == "skipped" {
+		r.logger.Debug().
+			Str("notification_id", n.ID).
+			Msg("notification hub disabled, deferring retry")
 		return
 	}
 

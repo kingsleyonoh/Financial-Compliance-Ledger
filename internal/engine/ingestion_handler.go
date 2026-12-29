@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -92,7 +93,7 @@ func (ing *Ingestion) shouldDeadLetter(msg *nats.Msg) bool {
 // Returns nil on success. On failure, NAKs the message and returns
 // an error.
 func (ing *Ingestion) validateTenant(msg *nats.Msg, tenantID string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ing.baseContext(), 5*time.Second)
 	defer cancel()
 
 	tid, err := uuid.Parse(tenantID)
@@ -134,7 +135,7 @@ func (ing *Ingestion) validateTenant(msg *nats.Msg, tenantID string) error {
 func (ing *Ingestion) isDuplicate(
 	msg *nats.Msg, tenantID, externalID string,
 ) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ing.baseContext(), 5*time.Second)
 	defer cancel()
 
 	tid, _ := uuid.Parse(tenantID) // already validated
@@ -148,6 +149,14 @@ func (ing *Ingestion) isDuplicate(
 		_ = msg.Ack()
 		return true
 	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		ing.logger.Error().Err(err).
+			Str("tenant_id", tenantID).
+			Str("external_id", externalID).
+			Msg("failed to check duplicate external_id, rejecting")
+		_ = msg.Nak()
+		return true
+	}
 	// pgx.ErrNoRows means not found — not a duplicate
 	return false
 }
@@ -157,7 +166,7 @@ func (ing *Ingestion) isDuplicate(
 func (ing *Ingestion) persistDiscrepancy(
 	msg *nats.Msg, env *ingestEnvelope,
 ) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(ing.baseContext(), 10*time.Second)
 	defer cancel()
 
 	tid, _ := uuid.Parse(env.TenantID) // already validated

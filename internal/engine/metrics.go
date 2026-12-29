@@ -54,11 +54,8 @@ func (m *MetricsCollector) Start(ctx context.Context) {
 }
 
 // Snapshot queries current discrepancy counts by status and severity,
-// then updates the Prometheus gauges.
+// then updates the Prometheus gauges atomically after the query succeeds.
 func (m *MetricsCollector) Snapshot(ctx context.Context) error {
-	// Reset existing gauge values to avoid stale data
-	handlers.DiscrepanciesGauge.Reset()
-
 	rows, err := m.pool.Query(ctx, `
 		SELECT status, severity, COUNT(*)
 		FROM discrepancies
@@ -69,19 +66,31 @@ func (m *MetricsCollector) Snapshot(ctx context.Context) error {
 	}
 	defer rows.Close()
 
+	type metricRow struct {
+		status   string
+		severity string
+		count    int
+	}
+	var collected []metricRow
 	total := 0
 	for rows.Next() {
-		var status, severity string
-		var count int
-		if err := rows.Scan(&status, &severity, &count); err != nil {
+		var r metricRow
+		if err := rows.Scan(&r.status, &r.severity, &r.count); err != nil {
 			return fmt.Errorf("metrics.Snapshot: scan: %w", err)
 		}
-		handlers.DiscrepanciesGauge.WithLabelValues(status, severity).
-			Set(float64(count))
-		total += count
+		collected = append(collected, r)
+		total += r.count
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("metrics.Snapshot: rows: %w", err)
+	}
+
+	// Only reset gauges after DB query succeeds so transient errors do not
+	// wipe out Prometheus metrics.
+	handlers.DiscrepanciesGauge.Reset()
+	for _, r := range collected {
+		handlers.DiscrepanciesGauge.WithLabelValues(r.status, r.severity).
+			Set(float64(r.count))
 	}
 
 	m.logger.Info().

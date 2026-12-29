@@ -3,12 +3,15 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/ctxutil"
 	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/domain"
@@ -88,37 +91,34 @@ func decodeWorkflowRequest(
 	return &req, true
 }
 
-// checkOptimisticLock validates expected_sequence against the current
-// latest sequence. Returns false if conflict (error already written).
-func (h *DiscrepancyHandler) checkOptimisticLock(
-	w http.ResponseWriter, r *http.Request,
-	tid uuid.UUID, discID uuid.UUID, req *workflowRequest,
-) bool {
-	if req.ExpectedSequence == nil {
-		return true
+// verifySequenceInTx enforces optimistic locking inside an active transaction
+// while the discrepancy row is locked FOR UPDATE (eliminating TOCTOU races).
+func verifySequenceInTx(
+	ctx context.Context, tx pgx.Tx, tid, discID uuid.UUID, expectedSeq *float64,
+) error {
+	if expectedSeq == nil {
+		return nil
 	}
-	expected := int64(*req.ExpectedSequence)
-	current, err := h.eventStore.GetLatestSequence(r.Context(), tid, discID)
+	expected := int64(*expectedSeq)
+	current, err := store.GetLatestSequenceWith(ctx, tx, tid, discID)
 	if err != nil {
-		RespondError(w, http.StatusInternalServerError,
-			"SEQUENCE_CHECK_FAILED", "Failed to check sequence")
-		return false
+		return fmt.Errorf("SEQUENCE_CHECK_FAILED: %w", err)
 	}
 	if current != expected {
-		RespondError(w, http.StatusConflict, "SEQUENCE_CONFLICT",
-			fmt.Sprintf("Discrepancy was modified. Expected sequence %d, current is %d",
-				expected, current))
-		return false
+		return fmt.Errorf("SEQUENCE_CONFLICT: Discrepancy was modified. Expected sequence %d, current is %d",
+			expected, current)
 	}
-	return true
+	return nil
 }
 
-// executeTransition performs the common transactional pattern: fetch
-// discrepancy, validate transition, update status, append event, commit.
+// executeTransition performs the atomic transactional state transition:
+// row-lock discrepancy (FOR UPDATE), check optimistic sequence lock,
+// validate transition, update status, append event, commit.
 func (h *DiscrepancyHandler) executeTransition(
 	ctx context.Context, tid, discID uuid.UUID,
 	targetStatus string, resolvedAt *time.Time,
 	eventType, actor string, payload map[string]interface{},
+	expectedSeq *float64,
 ) (*transitionResult, error) {
 	pool := h.discrepancyStore.Pool()
 	tx, err := pool.Begin(ctx)
@@ -127,9 +127,16 @@ func (h *DiscrepancyHandler) executeTransition(
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
-	disc, err := store.GetByIDWith(ctx, tx, tid, discID)
+	disc, err := store.GetByIDForUpdateWith(ctx, tx, tid, discID)
 	if err != nil {
-		return nil, fmt.Errorf("NOT_FOUND: %w", err)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("NOT_FOUND: %w", err)
+		}
+		return nil, fmt.Errorf("FETCH_FAILED: %w", err)
+	}
+
+	if err := verifySequenceInTx(ctx, tx, tid, discID, expectedSeq); err != nil {
+		return nil, err
 	}
 
 	if !domain.ValidTransition(disc.Status, targetStatus) {
@@ -169,12 +176,16 @@ func respondTransitionError(
 ) {
 	msg := err.Error()
 	switch {
-	case len(msg) >= 9 && msg[:9] == "NOT_FOUND":
+	case strings.HasPrefix(msg, "NOT_FOUND:"):
 		RespondError(w, http.StatusNotFound,
 			"NOT_FOUND", "Discrepancy not found")
-	case len(msg) >= 18 && msg[:18] == "INVALID_TRANSITION":
+	case strings.HasPrefix(msg, "SEQUENCE_CONFLICT: "):
 		RespondError(w, http.StatusConflict,
-			"INVALID_TRANSITION", fmt.Sprintf("Cannot %s: %s", action, msg[20:]))
+			"SEQUENCE_CONFLICT", strings.TrimPrefix(msg, "SEQUENCE_CONFLICT: "))
+	case strings.HasPrefix(msg, "INVALID_TRANSITION: "):
+		RespondError(w, http.StatusConflict,
+			"INVALID_TRANSITION",
+			fmt.Sprintf("Cannot %s: %s", action, strings.TrimPrefix(msg, "INVALID_TRANSITION: ")))
 	default:
 		RespondError(w, http.StatusInternalServerError,
 			"INTERNAL_ERROR", fmt.Sprintf("Failed to %s", action))

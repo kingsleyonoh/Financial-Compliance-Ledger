@@ -21,6 +21,7 @@ type ErrorBody struct {
 }
 
 // RespondJSON writes a JSON response with the given status code and data.
+// Marshals before writing headers so encoding failures return a clean 500 JSON error.
 // If data is nil, only the status code is written with no body.
 func RespondJSON(w http.ResponseWriter, statusCode int, data interface{}) {
 	if data == nil {
@@ -28,12 +29,17 @@ func RespondJSON(w http.ResponseWriter, statusCode int, data interface{}) {
 		return
 	}
 
+	encoded, err := json.Marshal(data)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"code":"ENCODE_ERROR","message":"failed to encode response"}}` + "\n"))
+		return
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
-
-	if err := json.NewEncoder(w).Encode(data); err != nil {
-		http.Error(w, "failed to encode response", http.StatusInternalServerError)
-	}
+	_, _ = w.Write(append(encoded, '\n'))
 }
 
 // RespondError writes a standard JSON error response without details.

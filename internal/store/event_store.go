@@ -184,3 +184,85 @@ func (s *EventStore) ExistsForDiscrepancy(
 	}
 	return exists, nil
 }
+
+// ListByDiscrepancies fetches all ledger events for the given discrepancy IDs
+// in a single query (eliminating N+1 queries during report generation),
+// ordered chronologically by sequence_num ASC.
+func (s *EventStore) ListByDiscrepancies(
+	ctx context.Context, tenantID uuid.UUID, discrepancyIDs []uuid.UUID,
+) ([]*domain.LedgerEvent, error) {
+	if len(discrepancyIDs) == 0 {
+		return make([]*domain.LedgerEvent, 0), nil
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, tenant_id, discrepancy_id, event_type, actor,
+			actor_type, payload, sequence_num, created_at
+		FROM ledger_events
+		WHERE tenant_id = $1 AND discrepancy_id = ANY($2)
+		ORDER BY sequence_num ASC
+	`, tenantID, discrepancyIDs)
+	if err != nil {
+		return nil, fmt.Errorf("event_store.ListByDiscrepancies: %w", err)
+	}
+	defer rows.Close()
+
+	var events []*domain.LedgerEvent
+	for rows.Next() {
+		var e domain.LedgerEvent
+		var payloadBytes []byte
+		err := rows.Scan(
+			&e.ID, &e.TenantID, &e.DiscrepancyID, &e.EventType,
+			&e.Actor, &e.ActorType, &payloadBytes, &e.SequenceNum,
+			&e.CreatedAt,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("event_store.ListByDiscrepancies: scan: %w", err)
+		}
+		if payloadBytes != nil {
+			_ = json.Unmarshal(payloadBytes, &e.Payload)
+		}
+		events = append(events, &e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("event_store.ListByDiscrepancies: rows: %w", err)
+	}
+	return events, nil
+}
+
+// ExistingEventDiscrepancyIDs returns the set of discrepancy IDs (from the
+// provided batch) that already have at least one event of eventType.
+// Used by the escalation engine to avoid N+1 deduplication queries.
+func (s *EventStore) ExistingEventDiscrepancyIDs(
+	ctx context.Context, tenantID uuid.UUID,
+	discrepancyIDs []uuid.UUID, eventType string,
+) (map[uuid.UUID]struct{}, error) {
+	result := make(map[uuid.UUID]struct{})
+	if len(discrepancyIDs) == 0 {
+		return result, nil
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT discrepancy_id
+		FROM ledger_events
+		WHERE tenant_id = $1
+		  AND discrepancy_id = ANY($2)
+		  AND event_type = $3
+	`, tenantID, discrepancyIDs, eventType)
+	if err != nil {
+		return nil, fmt.Errorf("event_store.ExistingEventDiscrepancyIDs: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("event_store.ExistingEventDiscrepancyIDs: scan: %w", err)
+		}
+		result[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("event_store.ExistingEventDiscrepancyIDs: rows: %w", err)
+	}
+	return result, nil
+}

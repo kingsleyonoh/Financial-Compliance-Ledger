@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,8 +21,8 @@ func (h *ReportsHandler) SetStoragePath(path string) {
 }
 
 // Download handles GET /api/reports/{id}/download. It validates the
-// report exists, belongs to the requesting tenant, is completed, and
-// serves the file with appropriate headers.
+// report exists, belongs to the requesting tenant, is completed, resides
+// within the configured storage root, and serves the file safely.
 func (h *ReportsHandler) Download(w http.ResponseWriter, r *http.Request) {
 	tenantID := ctxutil.GetTenantID(r.Context())
 	if tenantID == "" {
@@ -68,6 +69,12 @@ func (h *ReportsHandler) Download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.storagePath != "" && !isContainedPath(h.storagePath, filePath) {
+		RespondError(w, http.StatusForbidden,
+			"INVALID_FILE_PATH", "Report file path is outside storage root")
+		return
+	}
+
 	if _, err := os.Stat(filePath); os.IsNotExist(err) {
 		RespondError(w, http.StatusInternalServerError,
 			"FILE_MISSING", "Report file missing")
@@ -85,9 +92,40 @@ func (h *ReportsHandler) Download(w http.ResponseWriter, r *http.Request) {
 	}
 
 	filename := filepath.Base(filePath)
+	disposition := mime.FormatMediaType("attachment", map[string]string{
+		"filename": filename,
+	})
+	if disposition == "" {
+		disposition = "attachment"
+	}
+
 	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Content-Disposition",
-		"attachment; filename=\""+filename+"\"")
+	w.Header().Set("Content-Disposition", disposition)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 
 	http.ServeFile(w, r, filePath)
+}
+
+// isContainedPath ensures targetPath resolves strictly within baseDir,
+// blocking directory traversal and symlink escapes.
+func isContainedPath(baseDir, targetPath string) bool {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return false
+	}
+	if evalBase, err := filepath.EvalSymlinks(absBase); err == nil {
+		absBase = evalBase
+	}
+	if evalTarget, err := filepath.EvalSymlinks(absTarget); err == nil {
+		absTarget = evalTarget
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

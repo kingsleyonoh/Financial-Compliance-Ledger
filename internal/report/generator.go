@@ -84,20 +84,17 @@ func (g *ReportGenerator) Generate(
 		return g.failReport(ctx, tenantID, reportID, "query discrepancies", err)
 	}
 
-	// Step 4: Query events for those discrepancies
-	var allEvents []*domain.LedgerEvent
+	// Step 4: Batch-query events for all matched discrepancies (avoids N+1)
+	discIDs := make([]uuid.UUID, 0, len(discs))
 	for _, d := range discs {
-		discID, parseErr := uuid.Parse(d.ID)
-		if parseErr != nil {
-			continue
+		if discID, parseErr := uuid.Parse(d.ID); parseErr == nil {
+			discIDs = append(discIDs, discID)
 		}
-		events, queryErr := g.eventStore.ListByDiscrepancy(ctx, tenantID, discID)
-		if queryErr != nil {
-			g.logger.Warn().Err(queryErr).Str("discrepancy_id", d.ID).
-				Msg("failed to query events for discrepancy")
-			continue
-		}
-		allEvents = append(allEvents, events...)
+	}
+	allEvents, err := g.eventStore.ListByDiscrepancies(ctx, tenantID, discIDs)
+	if err != nil {
+		g.logger.Warn().Err(err).Msg("failed to batch-query events for report")
+		allEvents = nil
 	}
 
 	// Step 5: Aggregate statistics
@@ -120,7 +117,7 @@ func (g *ReportGenerator) Generate(
 
 	// Step 7: Convert to PDF or save as HTML
 	filePath, fileSize, err := g.saveOutput(
-		tenantID.String(), reportID.String(), htmlBuf.Bytes(),
+		ctx, tenantID.String(), reportID.String(), htmlBuf.Bytes(),
 	)
 	if err != nil {
 		return g.failReport(ctx, tenantID, reportID, "save output", err)
@@ -144,10 +141,10 @@ func (g *ReportGenerator) Generate(
 
 // saveOutput tries wkhtmltopdf first, falls back to HTML.
 func (g *ReportGenerator) saveOutput(
-	tenantID, reportID string, htmlContent []byte,
+	ctx context.Context, tenantID, reportID string, htmlContent []byte,
 ) (string, int64, error) {
 	if checkWkhtmltopdfAvailable() {
-		return g.saveAsPDF(tenantID, reportID, htmlContent)
+		return g.saveAsPDF(ctx, tenantID, reportID, htmlContent)
 	}
 	g.logger.Warn().Msg("wkhtmltopdf not available, saving as HTML")
 	return saveReportFile(g.storagePath, tenantID, reportID, htmlContent, ".html")
@@ -155,7 +152,7 @@ func (g *ReportGenerator) saveOutput(
 
 // saveAsPDF writes HTML to a temp file, converts to PDF, cleans up.
 func (g *ReportGenerator) saveAsPDF(
-	tenantID, reportID string, htmlContent []byte,
+	ctx context.Context, tenantID, reportID string, htmlContent []byte,
 ) (string, int64, error) {
 	tmpFile, err := os.CreateTemp("", "report-*.html")
 	if err != nil {
@@ -177,7 +174,7 @@ func (g *ReportGenerator) saveAsPDF(
 		return "", 0, err
 	}
 
-	if err := convertHTMLToPDF(tmpFile.Name(), pdfPath); err != nil {
+	if err := convertHTMLToPDF(ctx, tmpFile.Name(), pdfPath); err != nil {
 		os.Remove(pdfPath)
 		// Fall back to HTML on conversion failure
 		g.logger.Warn().Err(err).Msg("PDF conversion failed, falling back to HTML")

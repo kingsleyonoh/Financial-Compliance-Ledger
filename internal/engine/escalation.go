@@ -28,6 +28,8 @@ type EscalationEngine struct {
 	logger            zerolog.Logger
 }
 
+const defaultEscalationInterval = 15 * time.Minute
+
 // NewEscalationEngine creates a new EscalationEngine.
 func NewEscalationEngine(
 	ruleStore *store.RuleStore,
@@ -37,6 +39,9 @@ func NewEscalationEngine(
 	logger zerolog.Logger,
 	interval time.Duration,
 ) *EscalationEngine {
+	if interval <= 0 {
+		interval = defaultEscalationInterval
+	}
 	return &EscalationEngine{
 		ruleStore:        ruleStore,
 		discrepancyStore: discrepancyStore,
@@ -91,6 +96,9 @@ func (e *EscalationEngine) Evaluate(ctx context.Context) error {
 	}
 
 	for _, tenantID := range tenantIDs {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err := e.evaluateTenant(ctx, tenantID); err != nil {
 			e.logger.Error().Err(err).
 				Str("tenant_id", tenantID.String()).
@@ -136,6 +144,9 @@ func (e *EscalationEngine) evaluateTenant(
 	}
 
 	for _, rule := range rules {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err := e.evaluateRule(ctx, tenantID, rule); err != nil {
 			e.logger.Error().Err(err).
 				Str("rule_id", rule.ID).
@@ -160,8 +171,21 @@ func (e *EscalationEngine) evaluateRule(
 	if err != nil {
 		return fmt.Errorf("evaluateRule: list: %w", err)
 	}
+	if len(discs) == 0 {
+		return nil
+	}
+
+	alreadyDone := e.batchExistingEventIDs(ctx, tenantID, rule.Action, discs)
 
 	for _, disc := range discs {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if discID, parseErr := uuid.Parse(disc.ID); parseErr == nil {
+			if _, exists := alreadyDone[discID]; exists {
+				continue
+			}
+		}
 		if err := e.executeAction(ctx, tenantID, rule, disc); err != nil {
 			e.logger.Error().Err(err).
 				Str("discrepancy_id", disc.ID).
@@ -170,4 +194,35 @@ func (e *EscalationEngine) evaluateRule(
 		}
 	}
 	return nil
+}
+
+// batchExistingEventIDs prefetches discrepancy IDs that already have the
+// dedup event for escalate/auto_close rules in a single query (avoiding N+1).
+func (e *EscalationEngine) batchExistingEventIDs(
+	ctx context.Context, tenantID uuid.UUID,
+	action string, discs []*domain.Discrepancy,
+) map[uuid.UUID]struct{} {
+	var eventType string
+	switch action {
+	case domain.ActionEscalate:
+		eventType = domain.EventEscalated
+	case domain.ActionAutoClose:
+		eventType = domain.EventAutoClosed
+	default:
+		return nil
+	}
+
+	ids := make([]uuid.UUID, 0, len(discs))
+	for _, d := range discs {
+		if id, err := uuid.Parse(d.ID); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	existing, err := e.eventStore.ExistingEventDiscrepancyIDs(
+		ctx, tenantID, ids, eventType)
+	if err != nil {
+		e.logger.Warn().Err(err).Msg("batch dedup query failed, falling back to per-item check")
+		return nil
+	}
+	return existing
 }
