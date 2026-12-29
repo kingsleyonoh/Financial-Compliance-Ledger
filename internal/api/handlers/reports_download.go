@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"mime"
 	"net/http"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/ctxutil"
 	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/domain"
+	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/safepath"
 )
 
 // SetStoragePath sets the base storage path for report files.
@@ -69,21 +71,39 @@ func (h *ReportsHandler) Download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if h.storagePath != "" && !isContainedPath(h.storagePath, filePath) {
-		RespondError(w, http.StatusForbidden,
-			"INVALID_FILE_PATH", "Report file path is outside storage root")
-		return
-	}
+	var (
+		openedFile *os.File
+		fileInfo   os.FileInfo
+		servePath  = filePath
+	)
 
-	if _, err := os.Stat(filePath); os.IsNotExist(err) {
-		RespondError(w, http.StatusInternalServerError,
-			"FILE_MISSING", "Report file missing")
-		return
+	if h.storagePath != "" {
+		f, info, resolved, openErr := safepath.OpenContained(h.storagePath, filePath)
+		if openErr != nil {
+			if errors.Is(openErr, safepath.ErrPathEscape) {
+				RespondError(w, http.StatusForbidden,
+					"INVALID_FILE_PATH", "Report file path is outside storage root")
+				return
+			}
+			RespondError(w, http.StatusInternalServerError,
+				"FILE_MISSING", "Report file missing")
+			return
+		}
+		defer f.Close()
+		openedFile = f
+		fileInfo = info
+		servePath = resolved
+	} else {
+		if _, err := os.Stat(filePath); os.IsNotExist(err) {
+			RespondError(w, http.StatusInternalServerError,
+				"FILE_MISSING", "Report file missing")
+			return
+		}
 	}
 
 	// Determine content type from file extension
 	contentType := "application/octet-stream"
-	ext := strings.ToLower(filepath.Ext(filePath))
+	ext := strings.ToLower(filepath.Ext(servePath))
 	switch ext {
 	case ".pdf":
 		contentType = "application/pdf"
@@ -91,7 +111,7 @@ func (h *ReportsHandler) Download(w http.ResponseWriter, r *http.Request) {
 		contentType = "text/html"
 	}
 
-	filename := filepath.Base(filePath)
+	filename := filepath.Base(servePath)
 	disposition := mime.FormatMediaType("attachment", map[string]string{
 		"filename": filename,
 	})
@@ -103,29 +123,9 @@ func (h *ReportsHandler) Download(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", disposition)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
-	http.ServeFile(w, r, filePath)
-}
-
-// isContainedPath ensures targetPath resolves strictly within baseDir,
-// blocking directory traversal and symlink escapes.
-func isContainedPath(baseDir, targetPath string) bool {
-	absBase, err := filepath.Abs(baseDir)
-	if err != nil {
-		return false
+	if openedFile != nil {
+		http.ServeContent(w, r, filename, fileInfo.ModTime(), openedFile)
+		return
 	}
-	absTarget, err := filepath.Abs(targetPath)
-	if err != nil {
-		return false
-	}
-	if evalBase, err := filepath.EvalSymlinks(absBase); err == nil {
-		absBase = evalBase
-	}
-	if evalTarget, err := filepath.EvalSymlinks(absTarget); err == nil {
-		absTarget = evalTarget
-	}
-	rel, err := filepath.Rel(absBase, absTarget)
-	if err != nil {
-		return false
-	}
-	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	http.ServeFile(w, r, servePath)
 }

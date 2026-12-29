@@ -114,3 +114,53 @@ func TestReportCleaner_RejectsPathTraversal(t *testing.T) {
 	_, statErr := os.Stat(outsideFile)
 	assert.NoError(t, statErr, "cleaner must never delete files outside storagePath")
 }
+
+func TestReportCleaner_RejectsIntermediateSymlinkDirEscape(t *testing.T) {
+	pool := newTestPool(t)
+	rs := store.NewReportStore(pool)
+	tenantID := seedTenant(t, pool, "cleanup-symlink-dir")
+	t.Cleanup(func() { cleanupTenantData(t, pool, tenantID) })
+
+	ctx := context.Background()
+	storageDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	outsideFile := filepath.Join(outsideDir, "protected.pdf")
+	require.NoError(t, os.WriteFile(outsideFile, []byte("do not delete via symlink dir"), 0o644))
+
+	linkDir := filepath.Join(storageDir, "tenant-link")
+	if err := os.Symlink(outsideDir, linkDir); err != nil {
+		t.Skipf("symlinks unavailable in this environment: %v", err)
+	}
+	escapedPath := filepath.Join(linkDir, "protected.pdf")
+
+	rpt := &domain.Report{
+		ReportType: domain.ReportTypeDailySummary,
+		Title:      "Symlink Dir Escape Test",
+		Parameters: map[string]interface{}{},
+		Status:     domain.ReportStatusPending,
+	}
+	created, err := rs.Create(ctx, tenantID, rpt)
+	require.NoError(t, err)
+
+	reportID, err := uuid.Parse(created.ID)
+	require.NoError(t, err)
+	sz := int64(len("do not delete via symlink dir"))
+	require.NoError(t, rs.UpdateStatus(ctx, tenantID, reportID, domain.ReportStatusCompleted, &escapedPath, &sz))
+
+	_, err = pool.Exec(ctx, `UPDATE reports SET created_at = $1 WHERE id = $2`,
+		time.Now().UTC().Add(-400*24*time.Hour), reportID)
+	require.NoError(t, err)
+
+	cleaner := engine.NewReportCleaner(rs, storageDir, zerolog.Nop())
+	require.NoError(t, cleaner.Cleanup(ctx))
+
+	// File outside storageDir referenced through an intermediate symlinked dir MUST still exist
+	_, statErr := os.Stat(outsideFile)
+	assert.NoError(t, statErr, "cleaner must never delete files reached via an intermediate symlinked dir")
+
+	// Report must not be marked cleaned because deletion was refused
+	updated, err := rs.GetByID(ctx, tenantID, reportID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.ReportStatusCompleted, updated.Status)
+}

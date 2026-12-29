@@ -12,9 +12,18 @@ const (
 	urlRedactedMask = "REDACTED"
 )
 
-// urlCredsPattern matches credentials embedded in common URL schemes
-// (e.g., postgres://user:pass@host, nats://token@host, https://u:p@host).
-var urlCredsPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@`)
+// urlCredsPattern matches credentials embedded in common URL schemes up to the
+// last '@' in the authority so passwords containing '@' are redacted completely
+// (e.g., postgres://user:p@ssword@db.internal:5432/ledger).
+var urlCredsPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/?#"']+)@`)
+
+// jsonSecretPattern redacts non-empty JSON string values whose key indicates a
+// secret (e.g., {"api_key":"sk_live_999","password":"pw"}).
+var jsonSecretPattern = regexp.MustCompile(`(?i)("(?:[^"\\]*(?:pass(?:word|wd)?|secret|token|key|auth(?:orization)?|credential)[^"\\]*)"\s*:\s*)"((?:\\.|[^"\\])+)"`)
+
+// querySecretPattern redacts sensitive URL query parameter values while
+// preserving surrounding parameters (e.g., ?api_key=sk_live_999&foo=bar).
+var querySecretPattern = regexp.MustCompile(`(?i)([?&][^=&\s"'#]*(?:pass|secret|token|key)[^=&\s"'#]*=)([^&\s"'#]+)`)
 
 // RedactURL strips userinfo (username/password/token) and sensitive query
 // parameters from a URL string so it is safe to include in logs or errors.
@@ -24,7 +33,8 @@ func RedactURL(raw string) string {
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme == "" {
-		return urlCredsPattern.ReplaceAllString(raw, "${1}"+redactedMask+"@")
+		out := urlCredsPattern.ReplaceAllString(raw, "${1}"+redactedMask+"@")
+		return querySecretPattern.ReplaceAllString(out, "${1}"+redactedMask)
 	}
 	if u.User != nil {
 		u.User = url.User(urlRedactedMask)
@@ -48,10 +58,12 @@ func RedactURL(raw string) string {
 	return u.String()
 }
 
-// SanitizeString redacts embedded URL credentials and any explicitly provided
-// secret values from s.
+// SanitizeString redacts embedded URL credentials, sensitive JSON fields,
+// sensitive query parameters, and any explicitly provided secret values from s.
 func SanitizeString(s string, secrets ...string) string {
 	out := urlCredsPattern.ReplaceAllString(s, "${1}"+redactedMask+"@")
+	out = jsonSecretPattern.ReplaceAllString(out, `${1}"`+redactedMask+`"`)
+	out = querySecretPattern.ReplaceAllString(out, "${1}"+redactedMask)
 	for _, secret := range secrets {
 		if secret != "" {
 			out = strings.ReplaceAll(out, secret, redactedMask)

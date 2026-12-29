@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -20,6 +21,14 @@ import (
 )
 
 const maxHubResponseBytes int64 = 1 << 20 // 1 MiB cap on hub response bodies
+
+// nonRetryableError marks an error that must not be retried (e.g., 3xx redirects).
+type nonRetryableError struct {
+	err error
+}
+
+func (e *nonRetryableError) Error() string { return e.err.Error() }
+func (e *nonRetryableError) Unwrap() error { return e.err }
 
 // NotificationSender is the interface for sending hub events.
 // Implemented by HubClient; can be mocked in tests.
@@ -97,6 +106,9 @@ func NewHubClientWithBackoff(
 		httpClient: &http.Client{
 			Timeout:   30 * time.Second,
 			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 		enabled:    enabled,
 		maxRetries: cfg.MaxNotificationRetries,
@@ -150,6 +162,10 @@ func (c *HubClient) SendEvent(
 
 		resp, err := c.doRequest(ctx, body)
 		if err != nil {
+			var nrErr *nonRetryableError
+			if errors.As(err, &nrErr) {
+				return nil, fmt.Errorf("hub_client.SendEvent: %w", err)
+			}
 			lastErr = err
 			continue
 		}
@@ -186,6 +202,13 @@ func (c *HubClient) doRequest(
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxHubResponseBytes))
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
+	}
+
+	// Reject redirects cleanly without following or retrying so X-API-Key is never forwarded
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, &nonRetryableError{
+			err: fmt.Errorf("unexpected redirect status: %d", resp.StatusCode),
+		}
 	}
 
 	// Server error — return error to trigger retry

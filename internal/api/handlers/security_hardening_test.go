@@ -98,6 +98,55 @@ func TestReportsHandler_Download_RejectsPathTraversal(t *testing.T) {
 	assert.NotContains(t, rec.Body.String(), "top secret")
 }
 
+func TestReportsHandler_Download_RejectsIntermediateSymlinkDirEscape(t *testing.T) {
+	pool := newTestPool(t)
+	rs := store.NewReportStore(pool)
+
+	storageDir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.pdf")
+	require.NoError(t, os.WriteFile(outsideFile, []byte("top secret via symlink dir"), 0o644))
+
+	linkDir := filepath.Join(storageDir, "escaped-link")
+	if err := os.Symlink(outsideDir, linkDir); err != nil {
+		t.Skipf("symlinks unavailable in this environment: %v", err)
+	}
+	escapedPath := filepath.Join(linkDir, "secret.pdf")
+
+	h := handlers.NewReportsHandler(rs, nil)
+	h.SetStoragePath(storageDir)
+
+	tenantID := seedHandlerTenant(t, pool, "report-dl-symlink-dir")
+	t.Cleanup(func() { cleanupHandlerTenantData(t, pool, tenantID) })
+
+	rpt := &domain.Report{
+		ReportType: domain.ReportTypeDailySummary,
+		Title:      "Symlink Dir Probe",
+		Parameters: map[string]interface{}{"date_from": "2024-01-01", "date_to": "2024-01-31"},
+		Status:     domain.ReportStatusPending,
+	}
+	created, err := rs.Create(context.Background(), tenantID, rpt)
+	require.NoError(t, err)
+
+	reportID, _ := uuid.Parse(created.ID)
+	sz := int64(len("top secret via symlink dir"))
+	require.NoError(t, rs.UpdateStatus(context.Background(), tenantID, reportID,
+		domain.ReportStatusCompleted, &escapedPath, &sz))
+
+	reqCtx := ctxutil.SetTenantID(context.Background(), tenantID.String())
+	req := httptest.NewRequest(http.MethodGet, "/api/reports/"+created.ID+"/download", nil).WithContext(reqCtx)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", created.ID)
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+
+	rec := httptest.NewRecorder()
+	h.Download(rec, req)
+
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Contains(t, rec.Body.String(), "INVALID_FILE_PATH")
+	assert.NotContains(t, rec.Body.String(), "top secret via symlink dir")
+}
+
 func TestReportsHandler_BoundedBackgroundGenerationAndGracefulWait(t *testing.T) {
 	pool := newTestPool(t)
 	ds := store.NewDiscrepancyStore(pool)

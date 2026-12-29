@@ -4,14 +4,13 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 
 	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/domain"
+	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/safepath"
 	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/store"
 )
 
@@ -114,25 +113,29 @@ func (rc *ReportCleaner) cleanupReport(
 
 	// Delete file from disk if path is set and strictly inside storagePath
 	if rpt.FilePath != nil && *rpt.FilePath != "" {
-		if rc.storagePath != "" && !isPathWithinDir(rc.storagePath, *rpt.FilePath) {
-			rc.logger.Warn().
-				Str("report_id", rpt.ID).
-				Str("file_path", *rpt.FilePath).
-				Msg("refusing to delete report file outside storage directory")
-			return -1
-		}
+		if rc.storagePath != "" {
+			freed, err := safepath.RemoveContained(rc.storagePath, *rpt.FilePath)
+			if err != nil {
+				rc.logger.Warn().Err(err).
+					Str("report_id", rpt.ID).
+					Str("file_path", *rpt.FilePath).
+					Msg("refusing to delete report file outside storage directory")
+				return -1
+			}
+			freedBytes = freed
+		} else {
+			info, err := os.Stat(*rpt.FilePath)
+			if err == nil {
+				freedBytes = info.Size()
+			}
 
-		info, err := os.Stat(*rpt.FilePath)
-		if err == nil {
-			freedBytes = info.Size()
-		}
-
-		if err := os.Remove(*rpt.FilePath); err != nil && !os.IsNotExist(err) {
-			rc.logger.Warn().Err(err).
-				Str("report_id", rpt.ID).
-				Str("file_path", *rpt.FilePath).
-				Msg("failed to delete report file")
-			return -1
+			if err := os.Remove(*rpt.FilePath); err != nil && !os.IsNotExist(err) {
+				rc.logger.Warn().Err(err).
+					Str("report_id", rpt.ID).
+					Str("file_path", *rpt.FilePath).
+					Msg("failed to delete report file")
+				return -1
+			}
 		}
 	}
 
@@ -153,22 +156,4 @@ func (rc *ReportCleaner) cleanupReport(
 	}
 
 	return freedBytes
-}
-
-// isPathWithinDir checks that targetPath resolves strictly within baseDir
-// (preventing path traversal outside the configured report storage root).
-func isPathWithinDir(baseDir, targetPath string) bool {
-	absBase, err := filepath.Abs(baseDir)
-	if err != nil {
-		return false
-	}
-	absTarget, err := filepath.Abs(targetPath)
-	if err != nil {
-		return false
-	}
-	rel, err := filepath.Rel(absBase, absTarget)
-	if err != nil {
-		return false
-	}
-	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

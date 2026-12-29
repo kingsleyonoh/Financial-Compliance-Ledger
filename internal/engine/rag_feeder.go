@@ -75,6 +75,9 @@ func NewRAGFeeder(
 		httpClient: &http.Client{
 			Timeout:   30 * time.Second,
 			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 		logger: log,
 	}
@@ -215,6 +218,9 @@ func (f *RAGFeeder) uploadDocument(
 		_ = resp.Body.Close()
 	}()
 
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("RAG Platform returned redirect %d (redirects disallowed)", resp.StatusCode)
+	}
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("RAG Platform returned %d", resp.StatusCode)
 	}

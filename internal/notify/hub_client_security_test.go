@@ -155,6 +155,46 @@ func TestHubClient_ConcurrentSendEvent_Race(t *testing.T) {
 	wg.Wait()
 }
 
+func TestHubClient_SendEvent_RejectsRedirectWithoutLeakingAPIKey(t *testing.T) {
+	var targetHits int32
+	var leakedKey atomic.Value
+	leakedKey.Store("")
+
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&targetHits, 1)
+		leakedKey.Store(r.Header.Get("X-API-Key"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"accepted","id":"stolen"}`))
+	}))
+	defer targetSrv.Close()
+
+	var sourceHits int32
+	sourceSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&sourceHits, 1)
+		http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer sourceSrv.Close()
+
+	cfg := &config.Config{
+		NotificationHubEnabled: true,
+		NotificationHubURL:     sourceSrv.URL,
+		NotificationHubAPIKey:  "hub-secret-api-key",
+		MaxNotificationRetries: 3,
+	}
+	client := notify.NewHubClientWithBackoff(cfg, zerolog.Nop(), []time.Duration{time.Millisecond})
+
+	resp, err := client.SendEvent(context.Background(), notify.HubEvent{
+		EventType: "compliance.escalation_triggered",
+		TenantID:  "tenant-redirect",
+	})
+	require.Error(t, err)
+	assert.Nil(t, resp)
+	assert.Contains(t, err.Error(), "307")
+	assert.Equal(t, int32(1), atomic.LoadInt32(&sourceHits), "3xx redirect must not be retried")
+	assert.Equal(t, int32(0), atomic.LoadInt32(&targetHits), "redirect target must never be contacted")
+	assert.Empty(t, leakedKey.Load().(string), "X-API-Key must never be leaked across redirect")
+}
+
 func BenchmarkHubClient_SendEvent_Disabled(b *testing.B) {
 	cfg := &config.Config{NotificationHubEnabled: false}
 	client := notify.NewHubClient(cfg, zerolog.Nop())

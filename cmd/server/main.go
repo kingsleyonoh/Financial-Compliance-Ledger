@@ -62,6 +62,7 @@ func main() {
 	reportsHandler := handlers.NewReportsHandler(rptStore, reportGen)
 	reportsHandler.SetStoragePath(cfg.ReportStoragePath)
 	reportsHandler.SetBaseContext(ctx)
+	reportsHandler.SetLogger(logger)
 
 	metricsHandler := handlers.NewMetricsHandler()
 

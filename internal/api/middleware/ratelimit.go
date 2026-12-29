@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	defaultMaxTrackedIPs = 10000
-	rateLimitSweepPeriod = time.Minute
+	defaultMaxTrackedIPs      = 10000
+	rateLimitSweepPeriod      = time.Minute
+	rateLimitCapSweepCooldown = 5 * time.Second
 )
 
 // ipRecord tracks request count and window start for a single IP.
@@ -29,6 +30,7 @@ type rateLimiter struct {
 	requestsPerMinute int
 	maxEntries        int
 	lastSweep         time.Time
+	sweepCount        int
 }
 
 // NewRateLimiter returns middleware that limits requests per IP address.
@@ -78,7 +80,8 @@ func (rl *rateLimiter) allow(ip string) bool {
 	defer rl.mu.Unlock()
 
 	now := time.Now()
-	if now.Sub(rl.lastSweep) >= rateLimitSweepPeriod || len(rl.records) >= rl.maxEntries {
+	if now.Sub(rl.lastSweep) >= rateLimitSweepPeriod ||
+		(len(rl.records) >= rl.maxEntries && now.Sub(rl.lastSweep) >= rateLimitCapSweepCooldown) {
 		rl.sweepExpiredLocked(now)
 	}
 
@@ -110,6 +113,7 @@ func (rl *rateLimiter) sweepExpiredLocked(now time.Time) {
 		}
 	}
 	rl.lastSweep = now
+	rl.sweepCount++
 }
 
 // evictOldestLocked deletes the entry with the earliest windowEnd to keep

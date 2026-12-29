@@ -40,6 +40,35 @@ func TestDefaultPoolConfig_SanitizesCredentialsOnError(t *testing.T) {
 	_, err := store.DefaultPoolConfig("postgres://admin:top_secret_pw@bad host:notaport/db")
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "top_secret_pw")
+
+	_, errAt := store.DefaultPoolConfig("postgres://admin:p@ssword_secret@bad host:notaport/ledger")
+	require.Error(t, errAt)
+	assert.NotContains(t, errAt.Error(), "ssword_secret")
+	assert.NotContains(t, errAt.Error(), "p@ssword_secret")
+
+	// pgx accepts unescaped '@' in password; verify pool query params still parse cleanly
+	cfgAt, errValidAt := store.DefaultPoolConfig("postgres://admin:p@ssword_secret@localhost:5432/ledger?pool_max_conns=14")
+	require.NoError(t, errValidAt)
+	assert.Equal(t, int32(14), cfgAt.MaxConns)
+
+	// NewPostgresPool must pass the parsed DSN password into SanitizeError on connection failure
+	_, errConn := store.NewPostgresPool("postgres://admin:p@ssword_secret@127.0.0.1:1/ledger?connect_timeout=1")
+	require.Error(t, errConn)
+	assert.NotContains(t, errConn.Error(), "ssword_secret")
+	assert.NotContains(t, errConn.Error(), "p@ssword_secret")
+}
+
+func TestDefaultPoolConfig_IgnoresPoolParamNameInsidePassword(t *testing.T) {
+	dsn := "postgres://fcl:pool_max_conns@localhost:5432/compliance_ledger"
+	cfg, err := store.DefaultPoolConfig(dsn)
+	require.NoError(t, err)
+	assert.Equal(t, int32(25), cfg.MaxConns, "pool_max_conns inside password must not override default MaxConns")
+}
+
+func TestRunMigrations_SanitizesDSNPasswordOnError(t *testing.T) {
+	err := store.RunMigrations("postgres://admin:mig_secret_pw_42@127.0.0.1:1/ledger?sslmode=disable", "file:///nonexistent/migrations")
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "mig_secret_pw_42")
 }
 
 func TestEventStore_ListByDiscrepancies_BatchQuery(t *testing.T) {

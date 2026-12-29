@@ -65,6 +65,52 @@ func TestSanitizeError_RedactsSecretsAndURLCreds(t *testing.T) {
 	assert.Equal(t, "", config.SanitizeError(nil))
 }
 
+func TestSanitizeString_AtSignInPasswordAndJSONAndQuery(t *testing.T) {
+	t.Run("at-sign in password redacts up to last at-sign in authority", func(t *testing.T) {
+		in := "dial postgres://user:p@ssword@db.internal:5432/ledger failed"
+		got := config.SanitizeString(in)
+		assert.Equal(t, "dial postgres://[REDACTED]@db.internal:5432/ledger failed", got)
+		assert.NotContains(t, got, "ssword")
+		assert.NotContains(t, got, "p@ssword")
+
+		multiAt := "postgres://u:a@b@c@db.internal:5432/ledger?sslmode=require"
+		gotMulti := config.SanitizeString(multiAt)
+		assert.Equal(t, "postgres://[REDACTED]@db.internal:5432/ledger?sslmode=require", gotMulti)
+
+		redacted := config.RedactURL("postgres://user:p@ssword@db.internal:5432/ledger?api_key=sk_999&sslmode=require")
+		assert.NotContains(t, redacted, "ssword")
+		assert.NotContains(t, redacted, "sk_999")
+		assert.Contains(t, redacted, "db.internal:5432/ledger")
+		assert.Contains(t, redacted, "sslmode=require")
+	})
+
+	t.Run("does not corrupt email in path or query", func(t *testing.T) {
+		in := "request https://api.example.com/users/alice@example.com?mode=fast failed"
+		got := config.SanitizeString(in)
+		assert.Equal(t, in, got)
+	})
+
+	t.Run("redacts JSON-quoted secrets", func(t *testing.T) {
+		in := `upstream error: {"api_key":"sk_live_999","password":"pw","status":"ok"}`
+		got := config.SanitizeString(in)
+		assert.NotContains(t, got, "sk_live_999")
+		assert.NotContains(t, got, `"pw"`)
+		assert.Contains(t, got, `"api_key":"[REDACTED]"`)
+		assert.Contains(t, got, `"password":"[REDACTED]"`)
+		assert.Contains(t, got, `"status":"ok"`)
+	})
+
+	t.Run("redacts query-param secrets while preserving non-secret params", func(t *testing.T) {
+		in := `GET https://api.example.com/events?api_key=sk_live_999&foo=bar`
+		got := config.SanitizeString(in)
+		assert.Equal(t, `GET https://api.example.com/events?api_key=[REDACTED]&foo=bar`, got)
+
+		inMulti := `?foo=bar&access_token=tok_abc&password=pw123&mode=strict`
+		gotMulti := config.SanitizeString(inMulti)
+		assert.Equal(t, `?foo=bar&access_token=[REDACTED]&password=[REDACTED]&mode=strict`, gotMulti)
+	})
+}
+
 func TestConfig_String_RedactsAllSecrets(t *testing.T) {
 	cfg := config.Config{
 		Port:                  "8080",
