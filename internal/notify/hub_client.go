@@ -7,15 +7,28 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
 
 	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/config"
 )
+
+const maxHubResponseBytes int64 = 1 << 20 // 1 MiB cap on hub response bodies
+
+// nonRetryableError marks an error that must not be retried (e.g., 3xx redirects).
+type nonRetryableError struct {
+	err error
+}
+
+func (e *nonRetryableError) Error() string { return e.err.Error() }
+func (e *nonRetryableError) Unwrap() error { return e.err }
 
 // NotificationSender is the interface for sending hub events.
 // Implemented by HubClient; can be mocked in tests.
@@ -61,22 +74,52 @@ func NewHubClient(cfg *config.Config, logger zerolog.Logger) *HubClient {
 
 // NewHubClientWithBackoff creates a HubClient with custom backoff
 // schedule. Used for testing with shorter delays.
+// Fails closed: remains disabled unless enabled=true AND both URL and API key are set.
 func NewHubClientWithBackoff(
 	cfg *config.Config, logger zerolog.Logger,
 	backoff []time.Duration,
 ) *HubClient {
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.NotificationHubURL), "/")
+	apiKey := strings.TrimSpace(cfg.NotificationHubAPIKey)
+	enabled := cfg.NotificationHubEnabled && baseURL != "" && apiKey != ""
+
+	log := logger.With().Str("component", "hub-client").Logger()
+	if cfg.NotificationHubEnabled && !enabled {
+		log.Warn().Msg("notification hub enabled without URL or API key; failing closed (disabled)")
+	}
+
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		IdleConnTimeout:       60 * time.Second,
+		MaxIdleConns:          20,
+		MaxIdleConnsPerHost:   10,
+	}
+
 	return &HubClient{
-		baseURL: cfg.NotificationHubURL,
-		apiKey:  cfg.NotificationHubAPIKey,
+		baseURL: baseURL,
+		apiKey:  apiKey,
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout:   30 * time.Second,
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
-		enabled:    cfg.NotificationHubEnabled,
+		enabled:    enabled,
 		maxRetries: cfg.MaxNotificationRetries,
 		backoff:    backoff,
-		logger: logger.With().
-			Str("component", "hub-client").Logger(),
+		logger:     log,
 	}
+}
+
+// Enabled reports whether the Notification Hub integration is active.
+func (c *HubClient) Enabled() bool {
+	return c.enabled
 }
 
 // SendEvent sends a HubEvent to the Notification Hub.
@@ -112,15 +155,17 @@ func (c *HubClient) SendEvent(
 				Dur("delay", delay).
 				Msg("retrying hub request")
 
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(delay):
+			if err := sleepWithContext(ctx, delay); err != nil {
+				return nil, err
 			}
 		}
 
 		resp, err := c.doRequest(ctx, body)
 		if err != nil {
+			var nrErr *nonRetryableError
+			if errors.As(err, &nrErr) {
+				return nil, fmt.Errorf("hub_client.SendEvent: %w", err)
+			}
 			lastErr = err
 			continue
 		}
@@ -142,7 +187,7 @@ func (c *HubClient) doRequest(
 	req, err := http.NewRequestWithContext(
 		ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
+		return nil, fmt.Errorf("create request: %s", config.SanitizeError(err, c.apiKey))
 	}
 
 	req.Header.Set("X-API-Key", c.apiKey)
@@ -150,13 +195,20 @@ func (c *HubClient) doRequest(
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("http request: %w", err)
+		return nil, fmt.Errorf("http request: %s", config.SanitizeError(err, c.apiKey))
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxHubResponseBytes))
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
+	}
+
+	// Reject redirects cleanly without following or retrying so X-API-Key is never forwarded
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, &nonRetryableError{
+			err: fmt.Errorf("unexpected redirect status: %d", resp.StatusCode),
+		}
 	}
 
 	// Server error — return error to trigger retry
@@ -174,8 +226,28 @@ func (c *HubClient) doRequest(
 
 // backoffDelay returns the delay for the given retry index.
 func (c *HubClient) backoffDelay(retryIndex int) time.Duration {
+	if len(c.backoff) == 0 {
+		return time.Second
+	}
+	if retryIndex < 0 {
+		return c.backoff[0]
+	}
 	if retryIndex < len(c.backoff) {
 		return c.backoff[retryIndex]
 	}
 	return c.backoff[len(c.backoff)-1]
+}
+
+// sleepWithContext waits for d or returns early if ctx is cancelled,
+// ensuring the underlying timer is stopped without leaking.
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

@@ -67,13 +67,13 @@ func Load() Config {
 		RAGPlatformAPIKey: getEnv("RAG_PLATFORM_API_KEY", ""),
 		RAGFeedEnabled:    getEnvBool("RAG_FEED_ENABLED", false),
 
-		EscalationIntervalMinutes: getEnvInt("ESCALATION_INTERVAL_MINUTES", 15),
-		MaxNotificationRetries:    getEnvInt("MAX_NOTIFICATION_RETRIES", 3),
+		EscalationIntervalMinutes: getEnvPositiveInt("ESCALATION_INTERVAL_MINUTES", 15),
+		MaxNotificationRetries:    getEnvPositiveInt("MAX_NOTIFICATION_RETRIES", 3),
 
 		SelfRegistrationEnabled: getEnvBool("SELF_REGISTRATION_ENABLED", true),
 
 		ReportStoragePath: getEnv("REPORT_STORAGE_PATH", "data/reports"),
-		ReportMaxEvents:   getEnvInt("REPORT_MAX_EVENTS", 10000),
+		ReportMaxEvents:   getEnvPositiveInt("REPORT_MAX_EVENTS", 10000),
 	}
 }
 
@@ -85,15 +85,15 @@ func getEnv(key, fallback string) string {
 	return fallback
 }
 
-// getEnvInt parses an environment variable as an integer.
-// Returns the fallback if the variable is not set or cannot be parsed.
-func getEnvInt(key string, fallback int) int {
+// getEnvPositiveInt parses an environment variable as a positive integer.
+// Returns the fallback if the variable is not set, cannot be parsed, or is <= 0.
+func getEnvPositiveInt(key string, fallback int) int {
 	v := os.Getenv(key)
 	if v == "" {
 		return fallback
 	}
 	n, err := strconv.Atoi(v)
-	if err != nil {
+	if err != nil || n <= 0 {
 		return fallback
 	}
 	return n

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -15,8 +16,9 @@ import (
 )
 
 const (
-	apiKeyHeader = "X-API-Key"
-	cacheTTL     = 5 * time.Minute
+	apiKeyHeader          = "X-API-Key"
+	cacheTTL              = 5 * time.Minute
+	maxTenantCacheEntries = 10000
 )
 
 // tenantCacheEntry stores a cached tenant lookup result.
@@ -26,18 +28,22 @@ type tenantCacheEntry struct {
 	cachedAt time.Time
 }
 
-// TenantMiddleware resolves API keys to tenant IDs with in-memory caching.
+// TenantMiddleware resolves API keys to tenant IDs with bounded in-memory caching.
 type TenantMiddleware struct {
-	pool  *pgxpool.Pool
-	mu    sync.RWMutex
-	cache map[string]*tenantCacheEntry
+	pool       *pgxpool.Pool
+	mu         sync.RWMutex
+	cache      map[string]*tenantCacheEntry
+	maxEntries int
+	lastSweep  time.Time
 }
 
 // NewTenantMiddleware creates a new TenantMiddleware.
 func NewTenantMiddleware(pool *pgxpool.Pool) *TenantMiddleware {
 	return &TenantMiddleware{
-		pool:  pool,
-		cache: make(map[string]*tenantCacheEntry),
+		pool:       pool,
+		cache:      make(map[string]*tenantCacheEntry),
+		maxEntries: maxTenantCacheEntries,
+		lastSweep:  time.Now(),
 	}
 }
 
@@ -100,7 +106,7 @@ func (tm *TenantMiddleware) lookupTenant(
 		SELECT id, is_active FROM tenants WHERE api_key = $1
 	`, hashedKey).Scan(&tenantID, &isActive)
 	if err != nil {
-		if err == pgx.ErrNoRows {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return "", false, err
 		}
 		return "", false, err
@@ -111,27 +117,59 @@ func (tm *TenantMiddleware) lookupTenant(
 // getFromCache returns a cached entry if it exists and is not expired.
 func (tm *TenantMiddleware) getFromCache(hashedKey string) (*tenantCacheEntry, bool) {
 	tm.mu.RLock()
-	defer tm.mu.RUnlock()
-
 	entry, exists := tm.cache[hashedKey]
+	tm.mu.RUnlock()
+
 	if !exists {
 		return nil, false
 	}
 	if time.Since(entry.cachedAt) > cacheTTL {
+		tm.mu.Lock()
+		if cur, ok := tm.cache[hashedKey]; ok && time.Since(cur.cachedAt) > cacheTTL {
+			delete(tm.cache, hashedKey)
+		}
+		tm.mu.Unlock()
 		return nil, false
 	}
 	return entry, true
 }
 
-// setCache stores a tenant lookup result in the cache.
+// setCache stores a tenant lookup result in the bounded cache, sweeping
+// expired entries periodically to avoid unbounded growth.
 func (tm *TenantMiddleware) setCache(hashedKey, tenantID string, isActive bool) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 
+	now := time.Now()
+	if now.Sub(tm.lastSweep) >= cacheTTL || len(tm.cache) >= tm.maxEntries {
+		for k, entry := range tm.cache {
+			if now.Sub(entry.cachedAt) > cacheTTL {
+				delete(tm.cache, k)
+			}
+		}
+		tm.lastSweep = now
+	}
+
+	if _, exists := tm.cache[hashedKey]; !exists && len(tm.cache) >= tm.maxEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, entry := range tm.cache {
+			if first || entry.cachedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = entry.cachedAt
+				first = false
+			}
+		}
+		if !first {
+			delete(tm.cache, oldestKey)
+		}
+	}
+
 	tm.cache[hashedKey] = &tenantCacheEntry{
 		tenantID: tenantID,
 		isActive: isActive,
-		cachedAt: time.Now(),
+		cachedAt: now,
 	}
 }
 

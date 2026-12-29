@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -36,6 +38,10 @@ func main() {
 	}
 	defer pool.Close()
 
+	// Shared lifecycle context for all background workers
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	healthHandler := handlers.NewHealthHandler(pool, cfg.NATSURL)
 	tenantHandler := handlers.NewTenantHandler(pool, &cfg)
 
@@ -47,7 +53,6 @@ func main() {
 	rulesHandler := handlers.NewRulesHandler(rs)
 	statsHandler := handlers.NewStatsHandler(pool)
 
-	// Ensure report storage directory exists
 	if err := os.MkdirAll(cfg.ReportStoragePath, 0o755); err != nil {
 		logger.Warn().Err(err).Msg("failed to create report storage directory")
 	}
@@ -56,6 +61,8 @@ func main() {
 		ds, es, rptStore, cfg.ReportStoragePath, cfg.ReportMaxEvents, logger)
 	reportsHandler := handlers.NewReportsHandler(rptStore, reportGen)
 	reportsHandler.SetStoragePath(cfg.ReportStoragePath)
+	reportsHandler.SetBaseContext(ctx)
+	reportsHandler.SetLogger(logger)
 
 	metricsHandler := handlers.NewMetricsHandler()
 
@@ -72,62 +79,70 @@ func main() {
 		MetricsHandler:     metricsHandler,
 	})
 
-	// Shared context for all background goroutines
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// Start NATS JetStream ingestion consumer
-	ingestion, err := engine.NewIngestion(&cfg, ds, es, pool, logger)
-	if err != nil {
-		logger.Warn().Err(err).Msg("failed to create NATS ingestion consumer — running without event ingestion")
-	} else {
-		if startErr := ingestion.Start(ctx); startErr != nil {
+	// Start NATS JetStream ingestion consumer only when explicitly configured
+	var ingestion *engine.Ingestion
+	if strings.TrimSpace(cfg.NATSURL) != "" {
+		ing, ingErr := engine.NewIngestion(&cfg, ds, es, pool, logger)
+		if ingErr != nil {
+			logger.Warn().Err(ingErr).Msg("failed to create NATS ingestion consumer — running without event ingestion")
+		} else if startErr := ing.Start(ctx); startErr != nil {
 			logger.Warn().Err(startErr).Msg("failed to start NATS ingestion consumer")
 		} else {
-			defer func() { _ = ingestion.Stop() }()
+			ingestion = ing
 		}
+	} else {
+		logger.Info().Msg("NATS_URL not set — running without NATS event ingestion (standalone mode)")
 	}
 
-	// Notification Hub client
 	hubClient := notify.NewHubClient(&cfg, logger)
 	ns := store.NewNotificationStore(pool)
 
-	// Start escalation engine with notification support
+	var wg sync.WaitGroup
 	escalationInterval := time.Duration(cfg.EscalationIntervalMinutes) * time.Minute
-	escEngine := engine.NewEscalationEngine(
-		rs, ds, es, pool, logger, escalationInterval)
+	escEngine := engine.NewEscalationEngine(rs, ds, es, pool, logger, escalationInterval)
 	escEngine.WithNotifications(ns, hubClient)
-	go escEngine.Start(ctx)
+	startWorker(&wg, func() { escEngine.Start(ctx) })
 
-	// Start notification retry goroutine
-	retrier := engine.NewNotificationRetrier(
-		ns, hubClient, cfg.MaxNotificationRetries, logger)
-	go retrier.Start(ctx)
+	retrier := engine.NewNotificationRetrier(ns, hubClient, cfg.MaxNotificationRetries, logger)
+	startWorker(&wg, func() { retrier.Start(ctx) })
 
-	// Start RAG feeder and sync goroutine
 	ragFeeder := engine.NewRAGFeeder(&cfg, ds, es, logger)
 	ragSyncer := engine.NewRAGSyncer(ragFeeder, ds, logger)
-	go ragSyncer.StartSync(ctx)
+	startWorker(&wg, func() { ragSyncer.StartSync(ctx) })
 
-	// Start metrics collector goroutine
 	metricsCollector := engine.NewMetricsCollector(pool, logger)
-	go metricsCollector.Start(ctx)
+	startWorker(&wg, func() { metricsCollector.Start(ctx) })
 
-	// Start report cleanup goroutine (daily at 02:00 UTC)
 	reportCleaner := engine.NewReportCleaner(rptStore, cfg.ReportStoragePath, logger)
-	go reportCleaner.Start(ctx)
+	startWorker(&wg, func() { reportCleaner.Start(ctx) })
 
-	srv := &http.Server{
-		Addr:         fmt.Sprintf(":%s", cfg.Port),
-		Handler:      router,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
-		IdleTimeout:  60 * time.Second,
+	srv := newHTTPServer(cfg.Port, router)
+	serverErrCh := make(chan error, 1)
+	go startServer(srv, logger, serverErrCh)
+
+	waitForShutdown(srv, logger, serverErrCh, cancel, ingestion, reportsHandler, &wg)
+}
+
+// newHTTPServer builds the HTTP server with hardened timeouts and header bounds.
+func newHTTPServer(port string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              fmt.Sprintf(":%s", port),
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
+}
 
-	go startServer(srv, logger)
-
-	waitForShutdown(srv, logger)
+// startWorker runs a background worker tracked by the shared WaitGroup.
+func startWorker(wg *sync.WaitGroup, fn func()) {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		fn()
+	}()
 }
 
 // newLogger creates a zerolog.Logger based on the configured log level.
@@ -159,34 +174,66 @@ func initDatabase(
 	return pool, nil
 }
 
-// startServer starts the HTTP server and logs any fatal errors.
-func startServer(srv *http.Server, logger zerolog.Logger) {
+// startServer starts the HTTP server and reports unexpected listen errors.
+func startServer(srv *http.Server, logger zerolog.Logger, errCh chan<- error) {
 	logger.Info().
 		Str("addr", srv.Addr).
 		Msg("HTTP server listening")
 
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		logger.Fatal().Err(err).Msg("server failed")
+		errCh <- err
 	}
 }
 
-// waitForShutdown blocks until a SIGINT or SIGTERM is received,
-// then gracefully shuts down the server with a 30-second timeout.
-func waitForShutdown(srv *http.Server, logger zerolog.Logger) {
+// waitForShutdown coordinates graceful shutdown of the HTTP server,
+// NATS consumer, background report jobs, and periodic workers before pool.Close().
+func waitForShutdown(
+	srv *http.Server,
+	logger zerolog.Logger,
+	serverErrCh <-chan error,
+	cancel context.CancelFunc,
+	ingestion *engine.Ingestion,
+	reportsHandler *handlers.ReportsHandler,
+	wg *sync.WaitGroup,
+) {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	sig := <-quit
+	defer signal.Stop(quit)
 
-	logger.Info().
-		Str("signal", sig.String()).
-		Msg("shutting down server")
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	if err := srv.Shutdown(ctx); err != nil {
-		logger.Fatal().Err(err).Msg("server forced to shutdown")
+	select {
+	case sig := <-quit:
+		logger.Info().Str("signal", sig.String()).Msg("shutting down server")
+	case err := <-serverErrCh:
+		logger.Error().Err(err).Msg("HTTP server exited unexpectedly; shutting down")
 	}
 
-	logger.Info().Msg("server stopped gracefully")
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer shutdownCancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Error().Err(err).Msg("server forced to shutdown")
+	}
+
+	cancel()
+	if ingestion != nil {
+		if err := ingestion.Stop(); err != nil {
+			logger.Warn().Err(err).Msg("failed to stop NATS ingestion cleanly")
+		}
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		if reportsHandler != nil {
+			reportsHandler.Wait()
+		}
+		wg.Wait()
+		close(waitDone)
+	}()
+
+	select {
+	case <-waitDone:
+		logger.Info().Msg("server and background workers stopped gracefully")
+	case <-time.After(15 * time.Second):
+		logger.Warn().Msg("timed out waiting for background workers to exit")
+	}
 }

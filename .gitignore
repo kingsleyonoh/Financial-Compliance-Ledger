@@ -25,10 +25,12 @@ coverage.out
 .DS_Store
 Thumbs.db
 
-# Environment
-.env
-.env.local
-.env.*.local
+# Environment & Secrets
+.env*
+!.env.example
+**/credentials.json
+**/*.key
+**/*.pem
 
 # Generated reports
 data/reports/

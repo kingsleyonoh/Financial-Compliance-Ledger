@@ -1,11 +1,15 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/domain"
+	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/store"
 )
 
 // Acknowledge transitions a discrepancy from open to acknowledged.
@@ -25,15 +29,13 @@ func (h *DiscrepancyHandler) Acknowledge(
 			"MISSING_ACTOR", "actor field is required")
 		return
 	}
-	if !h.checkOptimisticLock(w, r, tid, discID, req) {
-		return
-	}
 
 	payload := map[string]interface{}{"previous_status": "open"}
 	result, err := h.executeTransition(
 		r.Context(), tid, discID,
 		domain.StatusAcknowledged, nil,
 		domain.EventAcknowledged, req.Actor, payload,
+		req.ExpectedSequence,
 	)
 	if err != nil {
 		respondTransitionError(w, err, "acknowledge")
@@ -63,9 +65,6 @@ func (h *DiscrepancyHandler) Investigate(
 			"MISSING_ACTOR", "actor field is required")
 		return
 	}
-	if !h.checkOptimisticLock(w, r, tid, discID, req) {
-		return
-	}
 
 	payload := map[string]interface{}{
 		"previous_status": domain.StatusAcknowledged,
@@ -78,6 +77,7 @@ func (h *DiscrepancyHandler) Investigate(
 		r.Context(), tid, discID,
 		domain.StatusInvestigating, nil,
 		domain.EventInvestigationStarted, req.Actor, payload,
+		req.ExpectedSequence,
 	)
 	if err != nil {
 		respondTransitionError(w, err, "investigate")
@@ -120,9 +120,6 @@ func (h *DiscrepancyHandler) Resolve(
 				req.ResolutionType))
 		return
 	}
-	if !h.checkOptimisticLock(w, r, tid, discID, req) {
-		return
-	}
 
 	now := time.Now()
 	payload := map[string]interface{}{
@@ -136,6 +133,7 @@ func (h *DiscrepancyHandler) Resolve(
 		r.Context(), tid, discID,
 		domain.StatusResolved, &now,
 		domain.EventResolved, req.Actor, payload,
+		req.ExpectedSequence,
 	)
 	if err != nil {
 		respondTransitionError(w, err, "resolve")
@@ -149,6 +147,7 @@ func (h *DiscrepancyHandler) Resolve(
 }
 
 // AddNote appends a note event to a discrepancy without changing its status.
+// Runs inside a transaction with row lock and optimistic sequence verification.
 func (h *DiscrepancyHandler) AddNote(
 	w http.ResponseWriter, r *http.Request,
 ) {
@@ -170,17 +169,29 @@ func (h *DiscrepancyHandler) AddNote(
 			"MISSING_CONTENT", "content field is required")
 		return
 	}
-	if !h.checkOptimisticLock(w, r, tid, discID, req) {
+
+	ctx := r.Context()
+	tx, err := h.discrepancyStore.Pool().Begin(ctx)
+	if err != nil {
+		RespondError(w, http.StatusInternalServerError,
+			"TX_FAILED", "Failed to start transaction")
+		return
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	if _, err := store.GetByIDForUpdateWith(ctx, tx, tid, discID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			RespondError(w, http.StatusNotFound,
+				"NOT_FOUND", "Discrepancy not found")
+			return
+		}
+		RespondError(w, http.StatusInternalServerError,
+			"FETCH_FAILED", "Failed to load discrepancy")
 		return
 	}
 
-	ctx := r.Context()
-
-	// Verify discrepancy exists (tenant-scoped)
-	_, err := h.discrepancyStore.GetByID(ctx, tid, discID)
-	if err != nil {
-		RespondError(w, http.StatusNotFound,
-			"NOT_FOUND", "Discrepancy not found")
+	if err := verifySequenceInTx(ctx, tx, tid, discID, req.ExpectedSequence); err != nil {
+		respondTransitionError(w, err, "add note")
 		return
 	}
 
@@ -189,10 +200,16 @@ func (h *DiscrepancyHandler) AddNote(
 		domain.EventNoteAdded, req.Actor, domain.ActorUser,
 		map[string]interface{}{"content": req.Content},
 	)
-	savedEvent, err := h.eventStore.Append(ctx, tid, event)
+	savedEvent, err := store.AppendWith(ctx, tx, tid, event)
 	if err != nil {
 		RespondError(w, http.StatusInternalServerError,
 			"EVENT_FAILED", "Failed to append event")
+		return
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		RespondError(w, http.StatusInternalServerError,
+			"COMMIT_FAILED", "Failed to commit note")
 		return
 	}
 

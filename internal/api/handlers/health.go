@@ -30,7 +30,7 @@ func NewHealthHandler(pool *pgxpool.Pool, natsURL string) *HealthHandler {
 // "connected" or "disconnected".
 func (h *HealthHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	pgStatus := h.checkPostgres(r.Context())
-	natsStatus := h.checkNATS()
+	natsStatus := h.checkNATS(r.Context())
 
 	RespondJSON(w, http.StatusOK, map[string]string{
 		"status": "ok",
@@ -54,8 +54,8 @@ func (h *HealthHandler) checkPostgres(ctx context.Context) string {
 	return "connected"
 }
 
-// checkNATS performs a TCP dial to the NATS URL to verify connectivity.
-func (h *HealthHandler) checkNATS() string {
+// checkNATS performs a context-aware TCP dial to the NATS URL to verify connectivity.
+func (h *HealthHandler) checkNATS(ctx context.Context) string {
 	if h.natsURL == "" {
 		return "disconnected"
 	}
@@ -75,10 +75,13 @@ func (h *HealthHandler) checkNATS() string {
 		host = net.JoinHostPort(host, "4222")
 	}
 
-	conn, err := net.DialTimeout("tcp", host, 2*time.Second)
+	dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(dialCtx, "tcp", host)
 	if err != nil {
 		return "disconnected"
 	}
-	conn.Close()
+	_ = conn.Close()
 	return "connected"
 }

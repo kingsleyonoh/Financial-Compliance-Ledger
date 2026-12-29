@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"errors"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/ctxutil"
 	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/domain"
+	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/safepath"
 )
 
 // SetStoragePath sets the base storage path for report files.
@@ -20,8 +23,8 @@ func (h *ReportsHandler) SetStoragePath(path string) {
 }
 
 // Download handles GET /api/reports/{id}/download. It validates the
-// report exists, belongs to the requesting tenant, is completed, and
-// serves the file with appropriate headers.
+// report exists, belongs to the requesting tenant, is completed, resides
+// within the configured storage root, and serves the file safely.
 func (h *ReportsHandler) Download(w http.ResponseWriter, r *http.Request) {
 	tenantID := ctxutil.GetTenantID(r.Context())
 	if tenantID == "" {
@@ -68,15 +71,39 @@ func (h *ReportsHandler) Download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := os.Stat(filePath); os.IsNotExist(err) {
-		RespondError(w, http.StatusInternalServerError,
-			"FILE_MISSING", "Report file missing")
-		return
+	var (
+		openedFile *os.File
+		fileInfo   os.FileInfo
+		servePath  = filePath
+	)
+
+	if h.storagePath != "" {
+		f, info, resolved, openErr := safepath.OpenContained(h.storagePath, filePath)
+		if openErr != nil {
+			if errors.Is(openErr, safepath.ErrPathEscape) {
+				RespondError(w, http.StatusForbidden,
+					"INVALID_FILE_PATH", "Report file path is outside storage root")
+				return
+			}
+			RespondError(w, http.StatusInternalServerError,
+				"FILE_MISSING", "Report file missing")
+			return
+		}
+		defer f.Close()
+		openedFile = f
+		fileInfo = info
+		servePath = resolved
+	} else {
+		if _, err := os.Stat(filePath); os.IsNotExist(err) {
+			RespondError(w, http.StatusInternalServerError,
+				"FILE_MISSING", "Report file missing")
+			return
+		}
 	}
 
 	// Determine content type from file extension
 	contentType := "application/octet-stream"
-	ext := strings.ToLower(filepath.Ext(filePath))
+	ext := strings.ToLower(filepath.Ext(servePath))
 	switch ext {
 	case ".pdf":
 		contentType = "application/pdf"
@@ -84,10 +111,21 @@ func (h *ReportsHandler) Download(w http.ResponseWriter, r *http.Request) {
 		contentType = "text/html"
 	}
 
-	filename := filepath.Base(filePath)
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Content-Disposition",
-		"attachment; filename=\""+filename+"\"")
+	filename := filepath.Base(servePath)
+	disposition := mime.FormatMediaType("attachment", map[string]string{
+		"filename": filename,
+	})
+	if disposition == "" {
+		disposition = "attachment"
+	}
 
-	http.ServeFile(w, r, filePath)
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", disposition)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	if openedFile != nil {
+		http.ServeContent(w, r, filename, fileInfo.ModTime(), openedFile)
+		return
+	}
+	http.ServeFile(w, r, servePath)
 }

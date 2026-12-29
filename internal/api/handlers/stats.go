@@ -29,7 +29,8 @@ type statsResponse struct {
 	Total      int            `json:"total"`
 }
 
-// GetStats returns aggregate discrepancy counts grouped by status and severity.
+// GetStats returns aggregate discrepancy counts grouped by status and severity
+// using a single atomic GROUP BY query instead of two sequential round-trips.
 func (h *StatsHandler) GetStats(w http.ResponseWriter, r *http.Request) {
 	tenantID := ctxutil.GetTenantID(r.Context())
 	if tenantID == "" {
@@ -48,65 +49,47 @@ func (h *StatsHandler) GetStats(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
-	byStatus, err := h.countByColumn(ctx, tid, "status")
+	resp, err := h.queryStats(ctx, tid)
 	if err != nil {
 		RespondError(w, http.StatusInternalServerError,
 			"STATS_FAILED", "Failed to compute statistics")
 		return
 	}
 
-	bySeverity, err := h.countByColumn(ctx, tid, "severity")
-	if err != nil {
-		RespondError(w, http.StatusInternalServerError,
-			"STATS_FAILED", "Failed to compute statistics")
-		return
-	}
-
-	total := 0
-	for _, count := range byStatus {
-		total += count
-	}
-
-	RespondJSON(w, http.StatusOK, statsResponse{
-		ByStatus:   byStatus,
-		BySeverity: bySeverity,
-		Total:      total,
-	})
+	RespondJSON(w, http.StatusOK, resp)
 }
 
-// countByColumn queries discrepancy counts grouped by the given column.
-// Column must be one of "status" or "severity" (validated by caller).
-func (h *StatsHandler) countByColumn(
-	ctx context.Context, tenantID uuid.UUID, column string,
-) (map[string]int, error) {
-	// Only allow known columns to prevent SQL injection
-	if column != "status" && column != "severity" {
-		return nil, fmt.Errorf("invalid column: %s", column)
-	}
-
-	query := fmt.Sprintf(
-		"SELECT %s, COUNT(*) FROM discrepancies WHERE tenant_id = $1 GROUP BY %s",
-		column, column,
-	)
-
-	rows, err := h.pool.Query(ctx, query, tenantID)
+// queryStats computes status, severity, and total counts in a single DB query.
+func (h *StatsHandler) queryStats(
+	ctx context.Context, tenantID uuid.UUID,
+) (statsResponse, error) {
+	rows, err := h.pool.Query(ctx, `
+		SELECT status, severity, COUNT(*)
+		FROM discrepancies
+		WHERE tenant_id = $1
+		GROUP BY status, severity
+	`, tenantID)
 	if err != nil {
-		return nil, fmt.Errorf("stats.countByColumn(%s): %w", column, err)
+		return statsResponse{}, fmt.Errorf("stats.queryStats: %w", err)
 	}
 	defer rows.Close()
 
-	counts := make(map[string]int)
+	resp := statsResponse{
+		ByStatus:   make(map[string]int),
+		BySeverity: make(map[string]int),
+	}
 	for rows.Next() {
-		var key string
+		var status, severity string
 		var count int
-		if err := rows.Scan(&key, &count); err != nil {
-			return nil, fmt.Errorf("stats.countByColumn(%s): scan: %w", column, err)
+		if err := rows.Scan(&status, &severity, &count); err != nil {
+			return statsResponse{}, fmt.Errorf("stats.queryStats: scan: %w", err)
 		}
-		counts[key] = count
+		resp.ByStatus[status] += count
+		resp.BySeverity[severity] += count
+		resp.Total += count
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("stats.countByColumn(%s): rows: %w", column, err)
+		return statsResponse{}, fmt.Errorf("stats.queryStats: rows: %w", err)
 	}
-
-	return counts, nil
+	return resp, nil
 }

@@ -148,7 +148,7 @@ func buildListWhere(
 	}
 	if includeCursor && filters.Cursor != "" {
 		where += fmt.Sprintf(
-			" AND (created_at, id) < (SELECT created_at, id FROM discrepancies WHERE id = $%d)",
+			" AND (created_at, id) < (SELECT created_at, id FROM discrepancies WHERE tenant_id = $1 AND id = $%d)",
 			idx,
 		)
 		args = append(args, filters.Cursor)

@@ -10,6 +10,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/domain"
+	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/safepath"
 	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/store"
 )
 
@@ -84,6 +85,9 @@ func (rc *ReportCleaner) Cleanup(ctx context.Context) error {
 	var freedBytes int64
 
 	for _, rpt := range reports {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		freed := rc.cleanupReport(ctx, rpt)
 		if freed >= 0 {
 			deletedCount++
@@ -107,19 +111,31 @@ func (rc *ReportCleaner) cleanupReport(
 ) int64 {
 	var freedBytes int64
 
-	// Delete file from disk if path is set
+	// Delete file from disk if path is set and strictly inside storagePath
 	if rpt.FilePath != nil && *rpt.FilePath != "" {
-		info, err := os.Stat(*rpt.FilePath)
-		if err == nil {
-			freedBytes = info.Size()
-		}
+		if rc.storagePath != "" {
+			freed, err := safepath.RemoveContained(rc.storagePath, *rpt.FilePath)
+			if err != nil {
+				rc.logger.Warn().Err(err).
+					Str("report_id", rpt.ID).
+					Str("file_path", *rpt.FilePath).
+					Msg("refusing to delete report file outside storage directory")
+				return -1
+			}
+			freedBytes = freed
+		} else {
+			info, err := os.Stat(*rpt.FilePath)
+			if err == nil {
+				freedBytes = info.Size()
+			}
 
-		if err := os.Remove(*rpt.FilePath); err != nil && !os.IsNotExist(err) {
-			rc.logger.Warn().Err(err).
-				Str("report_id", rpt.ID).
-				Str("file_path", *rpt.FilePath).
-				Msg("failed to delete report file")
-			return -1
+			if err := os.Remove(*rpt.FilePath); err != nil && !os.IsNotExist(err) {
+				rc.logger.Warn().Err(err).
+					Str("report_id", rpt.ID).
+					Str("file_path", *rpt.FilePath).
+					Msg("failed to delete report file")
+				return -1
+			}
 		}
 	}
 

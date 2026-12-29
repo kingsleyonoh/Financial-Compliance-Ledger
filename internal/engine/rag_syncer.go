@@ -61,6 +61,10 @@ func (s *RAGSyncer) StartSync(ctx context.Context) {
 // runSync performs a single sync pass: queries resolved discrepancies
 // since the last sync and feeds each one to the RAG Platform.
 func (s *RAGSyncer) runSync(ctx context.Context) {
+	if s.feeder == nil || !s.feeder.Enabled() {
+		return
+	}
+
 	since := s.lastSync
 	now := time.Now().UTC()
 
@@ -72,6 +76,9 @@ func (s *RAGSyncer) runSync(ctx context.Context) {
 
 	fed := 0
 	for _, disc := range discs {
+		if ctx.Err() != nil {
+			return
+		}
 		tenantID, parseErr := uuid.Parse(disc.TenantID)
 		if parseErr != nil {
 			s.logger.Warn().

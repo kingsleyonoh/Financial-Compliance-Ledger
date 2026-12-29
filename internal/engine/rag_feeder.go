@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,7 +19,10 @@ import (
 	"github.com/kingsleyonoh/Financial-Compliance-Ledger/internal/store"
 )
 
-const maxTimelineEvents = 50
+const (
+	maxTimelineEvents         = 50
+	maxRAGResponseBytes int64 = 1 << 20 // 1 MiB cap on RAG response drain
+)
 
 // RAGFeeder pushes resolved discrepancies to the Multi-Agent RAG Platform
 // for queryable compliance history. Feature-flagged via RAGFeedEnabled.
@@ -31,24 +37,55 @@ type RAGFeeder struct {
 }
 
 // NewRAGFeeder creates a new RAGFeeder from config.
+// Fails closed: remains disabled unless RAGFeedEnabled is true AND both
+// RAGPlatformURL and RAGPlatformAPIKey are configured.
 func NewRAGFeeder(
 	cfg *config.Config,
 	ds *store.DiscrepancyStore,
 	es *store.EventStore,
 	logger zerolog.Logger,
 ) *RAGFeeder {
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.RAGPlatformURL), "/")
+	apiKey := strings.TrimSpace(cfg.RAGPlatformAPIKey)
+	enabled := cfg.RAGFeedEnabled && baseURL != "" && apiKey != ""
+
+	log := logger.With().Str("component", "rag-feeder").Logger()
+	if cfg.RAGFeedEnabled && !enabled {
+		log.Warn().Msg("RAG feed enabled without URL or API key; failing closed (disabled)")
+	}
+
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		IdleConnTimeout:       60 * time.Second,
+		MaxIdleConns:          10,
+		MaxIdleConnsPerHost:   5,
+	}
+
 	return &RAGFeeder{
-		baseURL:          cfg.RAGPlatformURL,
-		apiKey:           cfg.RAGPlatformAPIKey,
-		enabled:          cfg.RAGFeedEnabled,
+		baseURL:          baseURL,
+		apiKey:           apiKey,
+		enabled:          enabled,
 		discrepancyStore: ds,
 		eventStore:       es,
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout:   30 * time.Second,
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
-		logger: logger.With().
-			Str("component", "rag-feeder").Logger(),
+		logger: log,
 	}
+}
+
+// Enabled reports whether the RAG feeder integration is active.
+func (f *RAGFeeder) Enabled() bool {
+	return f.enabled
 }
 
 // FeedResolved formats a resolved discrepancy as markdown with YAML
@@ -167,17 +204,23 @@ func (f *RAGFeeder) uploadDocument(
 	url := f.baseURL + "/api/documents"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, &body)
 	if err != nil {
-		return fmt.Errorf("create request: %w", err)
+		return fmt.Errorf("create request: %s", config.SanitizeError(err, f.apiKey))
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	req.Header.Set("X-API-Key", f.apiKey)
 
 	resp, err := f.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("http request: %w", err)
+		return fmt.Errorf("http request: %s", config.SanitizeError(err, f.apiKey))
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxRAGResponseBytes))
+		_ = resp.Body.Close()
+	}()
 
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return fmt.Errorf("RAG Platform returned redirect %d (redirects disallowed)", resp.StatusCode)
+	}
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("RAG Platform returned %d", resp.StatusCode)
 	}

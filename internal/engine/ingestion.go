@@ -7,6 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
@@ -31,11 +34,14 @@ type Ingestion struct {
 	logger           zerolog.Logger
 	subject          string
 	consumerName     string
+
+	mu     sync.RWMutex
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
-// NewIngestion creates a new Ingestion consumer. It connects to NATS,
-// obtains a JetStream context, but does not start consuming until
-// Start is called.
+// NewIngestion creates a new Ingestion consumer. It fails closed if NATSURL
+// is unset so standalone mode never attempts an implicit localhost connection.
 func NewIngestion(
 	cfg *config.Config,
 	discrepancyStore *store.DiscrepancyStore,
@@ -43,37 +49,45 @@ func NewIngestion(
 	pool *pgxpool.Pool,
 	logger zerolog.Logger,
 ) (*Ingestion, error) {
+	natsURL := strings.TrimSpace(cfg.NATSURL)
+	if natsURL == "" {
+		return nil, fmt.Errorf("ingestion.New: NATS_URL is not configured (disabled)")
+	}
+
 	opts := []nats.Option{
 		nats.Name("compliance-ledger-ingestion"),
+		nats.Timeout(5 * time.Second),
 	}
 	if cfg.NATSToken != "" {
 		opts = append(opts, nats.Token(cfg.NATSToken))
 	}
 
-	nc, err := nats.Connect(cfg.NATSURL, opts...)
+	nc, err := nats.Connect(natsURL, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("ingestion.New: connect to NATS: %w", err)
+		return nil, fmt.Errorf("ingestion.New: connect to NATS: %s",
+			config.SanitizeError(err, cfg.NATSToken))
 	}
 
 	js, err := nc.JetStream()
 	if err != nil {
 		nc.Close()
-		return nil, fmt.Errorf("ingestion.New: get JetStream context: %w", err)
+		return nil, fmt.Errorf("ingestion.New: get JetStream context: %s",
+			config.SanitizeError(err, cfg.NATSToken))
 	}
 
-	// Ensure a JetStream stream exists covering our subject. If one
-	// already exists (possibly with additional subjects), just use it.
-	_, err = js.AddStream(&nats.StreamConfig{
-		Name:     "RECON",
-		Subjects: []string{cfg.NATSSubject},
-	})
-	if err != nil {
-		// Stream may already exist — check if we can reach it.
-		if _, infoErr := js.StreamInfo("RECON"); infoErr != nil {
-			nc.Close()
-			return nil, fmt.Errorf("ingestion.New: ensure stream: %w", err)
+	// Ensure a JetStream stream exists covering our subject. If any stream
+	// already covers cfg.NATSSubject, reuse it; otherwise create RECON.
+	if _, streamErr := js.StreamNameBySubject(cfg.NATSSubject); streamErr != nil {
+		if _, addErr := js.AddStream(&nats.StreamConfig{
+			Name:     "RECON",
+			Subjects: []string{cfg.NATSSubject},
+		}); addErr != nil {
+			if _, infoErr := js.StreamInfo("RECON"); infoErr != nil {
+				nc.Close()
+				return nil, fmt.Errorf("ingestion.New: ensure stream: %s",
+					config.SanitizeError(addErr, cfg.NATSToken))
+			}
 		}
-		// Stream exists, proceed.
 	}
 
 	return &Ingestion{
@@ -85,13 +99,22 @@ func NewIngestion(
 		logger:           logger.With().Str("component", "ingestion").Logger(),
 		subject:          cfg.NATSSubject,
 		consumerName:     cfg.NATSConsumerName,
+		ctx:              context.Background(),
 	}, nil
 }
 
 // Start begins consuming messages from the configured NATS subject.
-// It creates a durable pull-based subscription and processes messages
-// asynchronously.
-func (ing *Ingestion) Start(_ context.Context) error {
+// Propagates ctx cancellation into all message handler DB operations.
+func (ing *Ingestion) Start(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	ing.mu.Lock()
+	ing.ctx = runCtx
+	ing.cancel = cancel
+	ing.mu.Unlock()
+
 	sub, err := ing.js.Subscribe(
 		ing.subject,
 		ing.handleMessage,
@@ -100,10 +123,14 @@ func (ing *Ingestion) Start(_ context.Context) error {
 		nats.AckWait(nats.DefaultTimeout),
 	)
 	if err != nil {
+		cancel()
 		return fmt.Errorf("ingestion.Start: subscribe: %w", err)
 	}
 
+	ing.mu.Lock()
 	ing.sub = sub
+	ing.mu.Unlock()
+
 	ing.logger.Info().
 		Str("subject", ing.subject).
 		Str("consumer", ing.consumerName).
@@ -111,10 +138,19 @@ func (ing *Ingestion) Start(_ context.Context) error {
 	return nil
 }
 
-// Stop drains the NATS connection and closes the subscription.
+// Stop cancels in-flight handler contexts, drains the subscription,
+// and closes the NATS connection.
 func (ing *Ingestion) Stop() error {
-	if ing.sub != nil {
-		if err := ing.sub.Drain(); err != nil {
+	ing.mu.Lock()
+	cancel := ing.cancel
+	sub := ing.sub
+	ing.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if sub != nil {
+		if err := sub.Drain(); err != nil {
 			ing.logger.Warn().Err(err).Msg("failed to drain subscription")
 		}
 	}
@@ -125,6 +161,17 @@ func (ing *Ingestion) Stop() error {
 	}
 	ing.logger.Info().Msg("ingestion stopped")
 	return nil
+}
+
+// baseContext returns the active lifecycle context for message handlers.
+func (ing *Ingestion) baseContext() context.Context {
+	ing.mu.RLock()
+	ctx := ing.ctx
+	ing.mu.RUnlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
 }
 
 // handleMessage processes a single NATS message through the ingestion
@@ -167,7 +214,7 @@ func (ing *Ingestion) handleMessage(msg *nats.Msg) {
 
 	// Check for duplicate external_id (idempotent skip)
 	if ing.isDuplicate(msg, env.TenantID, env.Payload.ExternalID) {
-		return // isDuplicate already ACK'd
+		return // isDuplicate already ACK'd or NAK'd on DB error
 	}
 
 	// Create discrepancy and append ledger event
